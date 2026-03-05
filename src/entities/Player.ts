@@ -95,24 +95,48 @@ export default class Player extends Phaser.Physics.Arcade.Sprite {
   }
 
   private handleInput(cursors: Phaser.Types.Input.Keyboard.CursorKeys) {
-    if (cursors.left.isDown) {
-      this.nextDirection.set(-1, 0);
-    } else if (cursors.right.isDown) {
-      this.nextDirection.set(1, 0);
-    } else if (cursors.up.isDown) {
-      this.nextDirection.set(0, -1);
-    } else if (cursors.down.isDown) {
-      this.nextDirection.set(0, 1);
+    const controlsInverted = !!this.getData('controlsInverted') || !!(this.gameScene as any).controlsInverted;
+
+    // Swap left/right when inverted; up/down remain the same
+    if (controlsInverted) {
+      if (cursors.left.isDown) {
+        this.nextDirection.set(1, 0);
+      } else if (cursors.right.isDown) {
+        this.nextDirection.set(-1, 0);
+      } else if (cursors.up.isDown) {
+        this.nextDirection.set(0, -1);
+      } else if (cursors.down.isDown) {
+        this.nextDirection.set(0, 1);
+      }
+    } else {
+      if (cursors.left.isDown) {
+        this.nextDirection.set(-1, 0);
+      } else if (cursors.right.isDown) {
+        this.nextDirection.set(1, 0);
+      } else if (cursors.up.isDown) {
+        this.nextDirection.set(0, -1);
+      } else if (cursors.down.isDown) {
+        this.nextDirection.set(0, 1);
+      }
     }
   }
 
   private processMovement() {
     const body = this.body as Phaser.Physics.Arcade.Body;
 
+    // If fully caught by a trap, stop all movement until the flag clears
+    if (this.getData('caught')) {
+      this.setVelocity(0, 0);
+      return;
+    }
+
     // Check for speed modifiers
     let speed = GAME.PLAYER_SPEED;
     if (this.getData('trapEffect')) {
       speed *= GAME.TRAP_SLOWDOWN;
+    }
+    if (this.getData('poisoned')) {
+      speed *= 0.6; // extra slow when poisoned
     }
 
     // Try to turn if we have a next direction
@@ -143,8 +167,9 @@ export default class Player extends Phaser.Physics.Arcade.Sprite {
 
   private tryTurn(direction: Phaser.Math.Vector2): boolean {
     // To turn, we must be close to the center of the current tile
-    const currentTileX = Math.floor(this.x / GRID.TILE_SIZE);
-    const currentTileY = Math.floor(this.y / GRID.TILE_SIZE);
+    const tile = this.gameScene.worldToTile(this.x, this.y);
+    const currentTileX = tile.x;
+    const currentTileY = tile.y;
 
     // Check if the target tile is valid
     const targetTileX = currentTileX + direction.x;
@@ -154,17 +179,12 @@ export default class Player extends Phaser.Physics.Arcade.Sprite {
       return false;
     }
 
-    // Check pixel alignment for turning
-    // Pacman logic: can only turn if 'close enough' to the center axis we are leaving
-    const centerX = (currentTileX * GRID.TILE_SIZE) + (GRID.TILE_SIZE / 2);
-    const centerY = (currentTileY * GRID.TILE_SIZE) + (GRID.TILE_SIZE / 2);
+    const centerX = currentTileX * GRID.TILE_SIZE + this.gameScene.mazeX + (GRID.TILE_SIZE / 2);
+    const centerY = currentTileY * GRID.TILE_SIZE + this.gameScene.mazeY + (GRID.TILE_SIZE / 2);
 
     const dist = Phaser.Math.Distance.Between(this.x, this.y, centerX, centerY);
 
-    // Allow turning if we are within a small threshold of the center
-    // This allows for 'cornering'
     if (dist < 8) {
-      // Snap to center of axis perpendicular to new direction
       if (direction.x !== 0) {
         this.y = centerY;
       } else {
@@ -179,17 +199,18 @@ export default class Player extends Phaser.Physics.Arcade.Sprite {
   private isValidMove(direction: Phaser.Math.Vector2): boolean {
     if (direction.length() === 0) return false;
 
-    // Look ahead logic
-    // We basically check if the center of the player + velocity would hit a wall
-    const tileX = Math.floor((this.x + direction.x * (GRID.TILE_SIZE / 2 + 2)) / GRID.TILE_SIZE);
-    const tileY = Math.floor((this.y + direction.y * (GRID.TILE_SIZE / 2 + 2)) / GRID.TILE_SIZE);
+    // Look ahead: check the tile the player will enter
+    const lookX = this.x + direction.x * (GRID.TILE_SIZE / 2 + 2);
+    const lookY = this.y + direction.y * (GRID.TILE_SIZE / 2 + 2);
+    const tile = this.gameScene.worldToTile(lookX, lookY);
 
-    return this.gameScene.isValidTile(tileX, tileY);
+    return this.gameScene.isValidTile(tile.x, tile.y);
   }
 
   private snapToGrid() {
-    this.x = Math.floor(this.x / GRID.TILE_SIZE) * GRID.TILE_SIZE + GRID.TILE_SIZE / 2;
-    this.y = Math.floor(this.y / GRID.TILE_SIZE) * GRID.TILE_SIZE + GRID.TILE_SIZE / 2;
+    const tile = this.gameScene.worldToTile(this.x, this.y);
+    this.x = tile.x * GRID.TILE_SIZE + this.gameScene.mazeX + GRID.TILE_SIZE / 2;
+    this.y = tile.y * GRID.TILE_SIZE + this.gameScene.mazeY + GRID.TILE_SIZE / 2;
   }
 
   private updateGraphics() {

@@ -1,12 +1,10 @@
 import Phaser from 'phaser';
-import { GRID, COLORS } from '../utils/Constants';
+import { GRID, GAME } from '../utils/Constants';
 import { FXManager } from '../utils/FXManager';
 
-export default class TrapTile extends Phaser.GameObjects.Graphics {
+export default class TrapTile extends Phaser.Physics.Arcade.Sprite {
   private isActive = true;
   private fxManager: FXManager;
-  public x: number;
-  public y: number;
 
   constructor(
     scene: Phaser.Scene,
@@ -14,70 +12,68 @@ export default class TrapTile extends Phaser.GameObjects.Graphics {
     y: number,
     fxManager: FXManager
   ) {
-    super(scene);
-    this.x = x;
-    this.y = y;
+    super(scene, x, y, 'trap-tile');
     this.fxManager = fxManager;
-    this.init();
     scene.add.existing(this);
-    this.createVisuals();
-  }
+    scene.physics.add.existing(this, true); // static body
 
-  private init() {
-    this.setPosition(this.x, this.y);
+    this.setDisplaySize(GRID.TILE_SIZE, GRID.TILE_SIZE);
+    this.setOrigin(0.5);
+    this.setDepth(5);
 
-    // Trap tile design - spiked pit
-    this.fillStyle(COLORS.TRAP_COLOR, 0.3);
-    this.fillCircle(0, 0, GRID.TILE_SIZE / 2);
-
-    this.lineStyle(2, COLORS.TRAP_COLOR, 0.8);
-    this.beginPath();
-    this.moveTo(-GRID.TILE_SIZE / 3, -GRID.TILE_SIZE / 3);
-    this.lineTo(GRID.TILE_SIZE / 3, GRID.TILE_SIZE / 3);
-    this.strokePath();
-
-    this.beginPath();
-    this.moveTo(GRID.TILE_SIZE / 3, -GRID.TILE_SIZE / 3);
-    this.lineTo(-GRID.TILE_SIZE / 3, GRID.TILE_SIZE / 3);
-    this.strokePath();
-  }
-
-  private createVisuals() {
-    // Retro style: No glow, maybe just a static marker or simple animation if needed.
-    // For now, no extra visuals needed beyond the tile itself.
+    const body = this.body as Phaser.Physics.Arcade.StaticBody;
+    // Ensure body covers the tile area
+    body.setSize(GRID.TILE_SIZE, GRID.TILE_SIZE);
+    body.setOffset(-GRID.TILE_SIZE / 2, -GRID.TILE_SIZE / 2);
   }
 
   activate(player: Phaser.Physics.Arcade.Sprite) {
     if (!this.isActive) return;
 
-    const body = player.body as Phaser.Physics.Arcade.Body;
+    if (player.getData('caught') || player.getData('trapEffect')) return;
 
-    // Apply slowdown effect
-    if (!player.getData('trapEffect')) {
+    this.fxManager.spawnTrapParticles(this.x, this.y);
+
+    // Caught phase
+    player.setData('caught', true);
+    player.setVelocity(0, 0);
+    player.setTintFill(0xff00ff);
+
+    this.scene.tweens.add({
+      targets: player,
+      alpha: 0.3,
+      duration: 180,
+      yoyo: true,
+      repeat: Math.floor(GAME.TRAP_CATCH_DURATION / 360),
+      onComplete: () => { player.alpha = 1; }
+    });
+
+    this.isActive = false;
+
+    // Slow phase after catch
+    this.scene.time.delayedCall(GAME.TRAP_CATCH_DURATION, () => {
+      if (!player.active) return;
+      player.setData('caught', false);
       player.setData('trapEffect', true);
-      player.setData('originalSpeed', body.speed);
+      player.clearTint();
+      player.setTintFill(0xff8800);
 
-      player.setData('trapEffect', true);
-      // Speed will be reduced automatically by Player.processMovement in the next frame
+      // Ensure immediate velocity reduction if moving
+      const body = player.body as Phaser.Physics.Arcade.Body;
+      body.velocity.x *= GAME.TRAP_SLOWDOWN;
+      body.velocity.y *= GAME.TRAP_SLOWDOWN;
 
-      // Visual feedback
-      this.fxManager.spawnTrapParticles(this.x, this.y);
-      player.setTintFill(0xff66ff);
-
-      // Deactivate temporarily
-      this.isActive = false;
-      this.scene.time.delayedCall(5000, () => {
-        this.isActive = true;
-      });
-
-      // Remove effect after duration
       this.scene.time.delayedCall(3000, () => {
-        if (player.data && player.data.values.trapEffect) {
+        if (player.active) {
           player.clearTint();
           player.setData('trapEffect', false);
-          // Velocity will be restored automatically by Player.processMovement in the next frame
         }
       });
-    }
+    });
+
+    // Re-arm
+    this.scene.time.delayedCall(GAME.TRAP_CATCH_DURATION + 4000, () => {
+      this.isActive = true;
+    });
   }
 }

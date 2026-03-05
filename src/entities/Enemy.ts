@@ -17,6 +17,13 @@ export default class Enemy extends Phaser.Physics.Arcade.Sprite {
   public lastY: number = 0;
   public stuckFrames: number = 0;
 
+  /** When true this ghost passes through maze walls (temporary ability) */
+  public isPhasing: boolean = false;
+  /** When true this ghost ignores the FRIGHTENED state this power-mode cycle */
+  public isResilient: boolean = false;
+  /** Timer reference to end phasing */
+  public phaseTimer: Phaser.Time.TimerEvent | null = null;
+
   constructor(
     scene: Phaser.Scene,
     x: number,
@@ -84,8 +91,17 @@ export default class Enemy extends Phaser.Physics.Arcade.Sprite {
 
   respawn() {
     this.clearTint();
+    this.setAlpha(1);
     this.setVelocity(0, 0);
     this.stateData = { state: GhostState.CHASE, duration: 20000 };
+
+    // Reset all special flags
+    this.isPhasing = false;
+    this.isResilient = false;
+    if (this.phaseTimer) {
+      this.phaseTimer.remove();
+      this.phaseTimer = null;
+    }
 
     // Reset stuck detection
     this.stuckFrames = 0;
@@ -104,16 +120,26 @@ export default class Enemy extends Phaser.Physics.Arcade.Sprite {
     this.eyes.setPosition(this.x, this.y);
 
     // Update ghost appearance based on state
-    switch (this.stateData.state) {
-      case GhostState.FRIGHTENED:
-        this.setTint(0x4444ff);
-        break;
-      case GhostState.EATEN:
-        this.setTint(0x000000);
-        break;
-      default:
-        // Reset to original color instead of clearing tint
-        this.setTint(this.originalColor);
+    if (this.isPhasing) {
+      // Semi-transparent purple shimmer while walking through walls
+      this.setAlpha(0.55);
+      this.setTint(0xcc66ff);
+    } else if (this.isResilient && this.stateData.state === GhostState.FRIGHTENED) {
+      // Should not happen (resilient ghosts skip FRIGHTENED), but safety tint
+      this.setAlpha(1);
+      this.setTint(this.originalColor);
+    } else {
+      this.setAlpha(1);
+      switch (this.stateData.state) {
+        case GhostState.FRIGHTENED:
+          this.setTint(0x4444ff);
+          break;
+        case GhostState.EATEN:
+          this.setTint(0x000000);
+          break;
+        default:
+          this.setTint(this.originalColor);
+      }
     }
   }
 }
