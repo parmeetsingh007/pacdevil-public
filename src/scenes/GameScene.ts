@@ -1,36 +1,58 @@
 import Phaser from 'phaser';
 import Player from '../entities/Player';
-import DynamicWall from '../entities/DynamicWall';
 import Enemy from '../entities/Enemy';
 import Pellet from '../entities/Pellet';
+import Cherry from '../entities/Cherry';
 import TrapTile from '../entities/TrapTile';
 import InputSystem from '../systems/InputSystem';
 import CollisionSystem from '../systems/CollisionSystem';
 import AISystem, { GhostState } from '../systems/AISystem';
 import { GRID, COLORS, GAME, TileType } from '../utils/Constants';
+import { PathFinder } from '../utils/PathFinder';
 import { FXManager } from '../utils/FXManager';
 import { SoundManager } from '../utils/SoundManager';
+import { LevelManager } from '../systems/LevelManager';
+import { MazeEventManager } from '../systems/MazeEventManager';
+import { GhostManager } from '../systems/GhostManager';
 
 export default class GameScene extends Phaser.Scene {
   public player!: Player;
   public ghosts!: Phaser.GameObjects.Group;
   public pellets!: Phaser.GameObjects.Group;
   public powerPellets!: Phaser.GameObjects.Group;
+  public cherries!: Phaser.GameObjects.Group;
   private inputSystem!: InputSystem;
   private collisionSystem!: CollisionSystem;
   private aiSystem!: AISystem;
   private fxManager!: FXManager;
   public soundManager!: SoundManager;
-  private score = 0;
+  private levelManager!: LevelManager;
+  private mazeEventManager!: MazeEventManager;
+  private ghostManager!: GhostManager;
+
+  public score = 0;
   private lives = 3;
-  private isGameOver = false;
+  public isGameOver = false;
   public playerPosition = new Phaser.Math.Vector2();
   public playerDirection = new Phaser.Math.Vector2(1, 0);
   public walls!: Phaser.Physics.Arcade.StaticGroup;
-  private dynamicWalls!: Phaser.GameObjects.Group;
-  private trapTiles!: Phaser.GameObjects.Group;
-  // private teleportTiles!: Phaser.GameObjects.Group; // Removed for simpler gameplay
-  private tileMap: number[][] = [];
+  public trapTiles!: Phaser.GameObjects.Group;
+  public ghostHousePosition = { x: 0, y: 0 };
+  public tileMap: number[][] = [];
+  private ghostTeleportCooldowns: Map<number, number> = new Map();
+
+  public mazeX = 0;
+  public mazeY = GRID.HUD_HEIGHT;
+
+  public get tileColumns() { return GRID.COLUMNS; }
+  public get tileRows() { return GRID.ROWS; }
+
+  private nextTrapRelocateScore = 300;
+  private lastGhostTeleport = 0;
+  private ghostTeleportInterval = Phaser.Math.Between(GAME.GHOST_TELEPORT_INTERVAL_MIN, GAME.GHOST_TELEPORT_INTERVAL_MAX);
+
+  public controlsInverted: boolean = false;
+  private controlsInversionTargetScore: number | null = null;
 
   constructor() {
     super('GameScene');
@@ -41,374 +63,144 @@ export default class GameScene extends Phaser.Scene {
     this.lives = 3;
     this.isGameOver = false;
     this.playerDirection.set(1, 0);
-    // Force UI to shut down and reload fresh
     this.scene.stop('UIScene');
+    this.levelManager = new LevelManager(this, this.fxManager);
   }
 
-  create() {
-    this.fxManager = new FXManager(this);
-    this.soundManager = new SoundManager(this);
-    this.soundManager.startSiren();
+  protected async create() {
+    try {
+      this.mazeX = Math.max(0, Math.floor((this.scale.width - GRID.WIDTH) / 2));
+      this.mazeY = GRID.HUD_HEIGHT;
+      this.physics.world.setBounds(this.mazeX, this.mazeY, GRID.WIDTH, GRID.HEIGHT);
 
-    this.initTileMap();
-    this.setupWorld();
-    this.setupSpecialTiles();
-    this.setupPlayer();
-    this.setupSystems();
-    this.setupGhosts();
-    this.setupPellets();
-    this.setupEvents();
+      this.fxManager = new FXManager(this);
+      this.soundManager = new SoundManager(this);
+      this.soundManager.startSiren();
 
-    // Launch UI overlay
-    this.scene.launch('UIScene');
-  }
+      if (!this.levelManager) this.levelManager = new LevelManager(this, this.fxManager);
+      this.mazeEventManager = new MazeEventManager(this);
+      this.ghostManager = new GhostManager(this);
 
-  private initTileMap() {
-    // Initialize empty tile map
-    this.tileMap = Array(GRID.ROWS).fill(0).map(() => Array(GRID.COLUMNS).fill(TileType.EMPTY));
+      this.trapTiles = this.levelManager.generateLevel();
+      this.setupWorld();
+      this.setupPlayer();
+      this.setupSystems();
+      this.setupGhosts();
+      this.setupPellets();
+      this.spawnCherries();
+      this.setupEvents();
 
-    // Set border walls
-    for (let x = 0; x < GRID.COLUMNS; x++) {
-      this.tileMap[0][x] = TileType.WALL;
-      this.tileMap[GRID.ROWS - 1][x] = TileType.WALL;
-    }
-
-    for (let y = 0; y < GRID.ROWS; y++) {
-      this.tileMap[y][0] = TileType.WALL;
-      this.tileMap[y][GRID.COLUMNS - 1] = TileType.WALL;
-    }
-
-    // Create a pillar layout for cleaner, arena-like gameplay
-    // Create a pillar layout for cleaner, arena-like gameplay
-    const PILLAR_SPACING = 4; // Space between potential pillar sites
-
-    for (let x = 2; x < GRID.COLUMNS - 2; x++) {
-      for (let y = 2; y < GRID.ROWS - 2; y++) {
-        // Place pillars at regular intervals
-        if (x % PILLAR_SPACING === 0 && y % PILLAR_SPACING === 0) {
-          this.tileMap[y][x] = TileType.WALL;
-          // Make it a 2x1 or 1x2 pillar randomly for variety, or keep it single block
-          // Let's make it a small cross/plus shape or just a single block for now to keep it open
-          // A single block at 48px is quite large (like 2x2 old blocks)
-        }
-      }
-    }
-
-    // Clear spawn area for player
-    const centerX = Math.floor(GRID.COLUMNS / 2);
-    const centerY = Math.floor(GRID.ROWS / 2) + 2;
-    this.clearArea(centerX, centerY, 2);
-
-    // Clear spawn areas for ghosts
-    this.clearArea(1, 1, 2);
-    this.clearArea(GRID.COLUMNS - 2, 1, 2);
-    this.clearArea(1, GRID.ROWS - 2, 2);
-    this.clearArea(GRID.COLUMNS - 2, GRID.ROWS - 2, 2);
-  }
-
-  private clearArea(centerX: number, centerY: number, radius: number) {
-    for (let y = centerY - radius; y <= centerY + radius; y++) {
-      for (let x = centerX - radius; x <= centerX + radius; x++) {
-        if (this.isValidBounds(x, y) && !this.isBorder(x, y)) {
-          this.tileMap[y][x] = TileType.EMPTY;
-        }
-      }
+      this.scene.launch('UIScene');
+    } catch (error) {
+      console.error('Error creating game scene:', error);
     }
   }
 
-  private isValidBounds(x: number, y: number): boolean {
-    return x >= 0 && x < GRID.COLUMNS && y >= 0 && y < GRID.ROWS;
+  public worldToTile(wx: number, wy: number): { x: number; y: number } {
+    return {
+      x: Math.floor((wx - this.mazeX) / GRID.TILE_SIZE),
+      y: Math.floor((wy - this.mazeY) / GRID.TILE_SIZE)
+    };
   }
 
-  private isBorder(x: number, y: number): boolean {
-    return x === 0 || x === GRID.COLUMNS - 1 || y === 0 || y === GRID.ROWS - 1;
+  public tileToWorld(tx: number, ty: number): { x: number; y: number } {
+    return {
+      x: tx * GRID.TILE_SIZE + this.mazeX + GRID.TILE_SIZE / 2,
+      y: ty * GRID.TILE_SIZE + this.mazeY + GRID.TILE_SIZE / 2
+    };
   }
 
   private setupWorld() {
-    // Classic black background
-    const bg = this.add.rectangle(
-      GRID.WIDTH / 2,
-      GRID.HEIGHT / 2,
-      GRID.WIDTH,
-      GRID.HEIGHT,
-      COLORS.BACKGROUND
-    );
+    this.add.rectangle(this.scale.width / 2, this.scale.height / 2, this.scale.width, this.scale.height, 0x0a0a15).setDepth(-2);
+    const bg = this.add.rectangle(this.mazeX + GRID.WIDTH / 2, this.mazeY + GRID.HEIGHT / 2, GRID.WIDTH, GRID.HEIGHT, COLORS.BACKGROUND).setDepth(-1);
     bg.setOrigin(0.5);
-
-    // Create walls using procedural texture
     this.walls = this.physics.add.staticGroup();
-
-    for (let y = 0; y < GRID.ROWS; y++) {
-      for (let x = 0; x < GRID.COLUMNS; x++) {
-        if (this.tileMap[y][x] === TileType.WALL) {
-          const wall = this.walls.create(
-            x * GRID.TILE_SIZE + GRID.TILE_SIZE / 2,
-            y * GRID.TILE_SIZE + GRID.TILE_SIZE / 2,
-            'wall'
-          ) as Phaser.Physics.Arcade.Sprite;
-          wall.setDisplaySize(GRID.TILE_SIZE, GRID.TILE_SIZE);
-          wall.refreshBody();
-        }
-      }
-    }
+    this.levelManager.createWalls(this.walls);
+    this.createGhostHouseVisual();
   }
 
-  private setupSpecialTiles() {
-    this.dynamicWalls = this.add.group();
-    this.trapTiles = this.add.group();
-    // this.teleportTiles = this.add.group(); // Removed for simpler gameplay
-
-    // Generate Dynamic Maze in the center
-    const startX = Math.floor(GRID.COLUMNS * 0.25);
-    const endX = Math.floor(GRID.COLUMNS * 0.75);
-    const startY = Math.floor(GRID.ROWS * 0.25);
-    const endY = Math.floor(GRID.ROWS * 0.75);
-
-    this.generateDynamicMaze(startX, endX, startY, endY);
-  }
-
-  private generateDynamicMaze(startX: number, endX: number, startY: number, endY: number) {
-    // Basic Maze Generation Strategy:
-    // Place "Wall Segments" (lines of 2-3 blocks) in a semi-random pattern
-    // structured by a larger grid to avoid total chaos.
-
-    const SEGMENT_SIZE = 3;
-
-    for (let x = startX; x <= endX; x += SEGMENT_SIZE) {
-      for (let y = startY; y <= endY; y += SEGMENT_SIZE) {
-
-        // Randomly decide to place a vertical or horizontal segment here
-        // 50% chance to put something, 50% open space
-        if (Math.random() < 0.6) {
-          const isVertical = Math.random() < 0.5;
-          const length = 2; // Fixed length for stability
-
-          if (isVertical) {
-            for (let i = 0; i < length; i++) {
-              const targetY = y + i;
-              if (targetY < GRID.ROWS - 1 && x < GRID.COLUMNS - 1 && this.isValidTile(x, targetY)) {
-                this.createDynamicWall(x, targetY, i * 200); // Stagger timing
-              }
-            }
-          } else {
-            for (let i = 0; i < length; i++) {
-              const targetX = x + i;
-              if (targetX < GRID.COLUMNS - 1 && y < GRID.ROWS - 1 && this.isValidTile(targetX, y)) {
-                this.createDynamicWall(targetX, y, i * 200);
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-
-  private createDynamicWall(x: number, y: number, delayOffset: number) {
-    // Check if a static wall exists and remove it
-    const staticWall = this.walls.getChildren().find(w => {
-      const s = w as Phaser.Physics.Arcade.Sprite;
-      return Math.abs(s.x - (x * GRID.TILE_SIZE + GRID.TILE_SIZE / 2)) < 5 &&
-        Math.abs(s.y - (y * GRID.TILE_SIZE + GRID.TILE_SIZE / 2)) < 5;
-    });
-
-    if (staticWall) {
-      staticWall.destroy();
-      this.tileMap[y][x] = TileType.EMPTY;
-    }
-
-    this.dynamicWalls.add(new DynamicWall(
-      this,
-      x * GRID.TILE_SIZE + GRID.TILE_SIZE / 2,
-      y * GRID.TILE_SIZE + GRID.TILE_SIZE / 2,
-      GAME.WALL_CHANGE_INTERVAL + delayOffset
-    ));
-
-    // Add trap tiles
-    const trapPositions = [
-      { x: 3, y: 3 },
-      { x: 15, y: 3 },
-      { x: 3, y: 17 },
-      { x: 15, y: 17 },
-      { x: 9, y: 13 }
-    ];
-
-    trapPositions.forEach(pos => {
-      this.trapTiles.add(new TrapTile(
-        this,
-        pos.x * GRID.TILE_SIZE + GRID.TILE_SIZE / 2,
-        pos.y * GRID.TILE_SIZE + GRID.TILE_SIZE / 2,
-        this.fxManager
-      ));
-      this.tileMap[pos.y][pos.x] = TileType.TRAP;
-    });
-
-    // Teleport tiles removed for simpler gameplay
-    // const teleportPositions = [
-    //   { x: 2, y: 10 },
-    //   { x: 16, y: 10 },
-    //   { x: 9, y: 3 },
-    //   { x: 9, y: 17 }
-    // ];
-
-    // for (let i = 0; i < teleportPositions.length; i += 2) {
-    //   const tile1 = new TeleportTile(
-    //     this,
-    //     teleportPositions[i].x * GRID.TILE_SIZE + GRID.TILE_SIZE / 2,
-    //     teleportPositions[i].y * GRID.TILE_SIZE + GRID.TILE_SIZE / 2,
-    //     this.fxManager
-    //   );
-
-    //   const tile2 = new TeleportTile(
-    //     this,
-    //     teleportPositions[i + 1].x * GRID.TILE_SIZE + GRID.TILE_SIZE / 2,
-    //     teleportPositions[i + 1].y * GRID.TILE_SIZE + GRID.TILE_SIZE / 2,
-    //     this.fxManager
-    //   );
-
-    //   tile1.pairWith(tile2);
-    //   this.teleportTiles.add(tile1);
-    //   this.teleportTiles.add(tile2);
-
-    //   this.tileMap[teleportPositions[i].y][teleportPositions[i].x] = TileType.TELEPORT;
-    //   this.tileMap[teleportPositions[i + 1].y][teleportPositions[i + 1].x] = TileType.TELEPORT;
-    // }
+  private createGhostHouseVisual() {
+    const hx = this.ghostHousePosition.x;
+    const hy = this.ghostHousePosition.y;
+    const doorTileY = hy - 3;
+    const doorPos = this.tileToWorld(hx, doorTileY);
+    const g = this.add.graphics();
+    g.fillStyle(0x00FFEE, 0.35);
+    g.fillRect(doorPos.x - GRID.TILE_SIZE / 2, doorPos.y - GRID.TILE_SIZE / 2, GRID.TILE_SIZE, GRID.TILE_SIZE);
+    g.lineStyle(2, 0x00FFEE, 0.9);
+    g.strokeRect(doorPos.x - GRID.TILE_SIZE / 2, doorPos.y - GRID.TILE_SIZE / 2, GRID.TILE_SIZE, GRID.TILE_SIZE);
+    g.setDepth(1);
   }
 
   private setupPlayer() {
-    this.player = new Player(
-      this,
-      GRID.TILE_SIZE * (Math.floor(GRID.COLUMNS / 2) + 0.5),
-      GRID.TILE_SIZE * (Math.floor(GRID.ROWS / 2) + 2.5), // Match clearArea
-      this.fxManager
-    );
+    const playerTileX = Math.floor(GRID.COLUMNS / 2);
+    const playerTileY = GRID.ROWS - 4;
+    const pos = this.tileToWorld(playerTileX, playerTileY);
+    this.player = new Player(this, pos.x, pos.y, this.fxManager);
     this.add.existing(this.player);
     this.playerPosition.set(this.player.x, this.player.y);
   }
 
   private setupGhosts() {
     this.ghosts = this.add.group();
-
     const ghostTypes = ['blinky', 'pinky', 'inky', 'clyde'];
-    const positions = [
-      { x: 1.5, y: 1.5 },   // Top-left corner
-      { x: GRID.COLUMNS - 1.5, y: 1.5 },  // Top-right corner
-      { x: 1.5, y: GRID.ROWS - 1.5 },  // Bottom-left corner
-      { x: GRID.COLUMNS - 1.5, y: GRID.ROWS - 1.5 }  // Bottom-right corner
-    ];
-
-    const colors = [
-      COLORS.GHOST_RED,
-      COLORS.GHOST_PINK,
-      COLORS.GHOST_CYAN,
-      COLORS.GHOST_ORANGE
-    ];
+    const colors = [COLORS.GHOST_RED, COLORS.GHOST_PINK, COLORS.GHOST_CYAN, COLORS.GHOST_ORANGE];
+    const houseX = this.ghostHousePosition.x;
+    const houseY = this.ghostHousePosition.y;
+    const spawnTiles = [{ x: houseX - 1, y: houseY }, { x: houseX + 1, y: houseY }, { x: houseX, y: houseY - 1 }, { x: houseX, y: houseY + 1 }];
 
     ghostTypes.forEach((type, i) => {
-      const ghost = new Enemy(
-        this,
-        positions[i].x * GRID.TILE_SIZE,
-        positions[i].y * GRID.TILE_SIZE,
-        type,
-        this.fxManager,
-        colors[i]
-      );
+      const wp = this.tileToWorld(spawnTiles[i].x, spawnTiles[i].y);
+      const ghost = new Enemy(this, wp.x, wp.y, type, this.fxManager, colors[i]);
       this.ghosts.add(ghost);
-
-      // Give ghosts immediate movement toward the center/player
-      const centerX = GRID.WIDTH / 2;
-      const centerY = GRID.HEIGHT / 2;
-      const dx = centerX - (positions[i].x * GRID.TILE_SIZE);
-      const dy = centerY - (positions[i].y * GRID.TILE_SIZE);
-      const angle = Math.atan2(dy, dx);
-
-      const velX = Math.cos(angle) * GAME.GHOST_SPEED;
-      const velY = Math.sin(angle) * GAME.GHOST_SPEED;
-
-      ghost.setVelocity(velX, velY);
-      ghost.direction.set(Math.sign(Math.cos(angle)), Math.sign(Math.sin(angle)));
-      ghost.stateData = { state: GhostState.CHASE, duration: 20000 };
+      this.ghostTeleportCooldowns.set(ghost.id, 0);
+      ghost.setVelocity(0, 0);
+      this.time.delayedCall(1000 + i * 500, () => {
+        if (ghost.active) ghost.stateData = { state: GhostState.CHASE, duration: 20000 };
+      });
     });
   }
 
   private setupPellets() {
     this.pellets = this.add.group();
     this.powerPellets = this.add.group();
-
-    // Create pellets in valid positions
-    for (let x = 1; x < GRID.COLUMNS - 1; x++) {
-      for (let y = 1; y < GRID.ROWS - 1; y++) {
-        // Skip special tiles and walls
-        if (this.isSpecialTilePosition(x, y) || this.isWallPosition(x, y)) continue;
-
-        const worldX = x * GRID.TILE_SIZE + GRID.TILE_SIZE / 2;
-        const worldY = y * GRID.TILE_SIZE + GRID.TILE_SIZE / 2;
-
-        // Add power pellets at corners
-        if ((x < 3 || x > GRID.COLUMNS - 4) && (y < 3 || y > GRID.ROWS - 4)) {
-          this.powerPellets.add(new Pellet(this, worldX, worldY, true));
-        } else {
-          this.pellets.add(new Pellet(this, worldX, worldY, false));
-        }
-      }
-    }
-  }
-
-  public isWall(x: number, y: number): boolean {
-    return this.tileMap[y]?.[x] === TileType.WALL;
-  }
-
-  public isValidTile(x: number, y: number): boolean {
-    return x >= 0 && x < GRID.COLUMNS &&
-      y >= 0 && y < GRID.ROWS &&
-      !this.isWall(x, y) &&
-      this.tileMap[y][x] !== TileType.GHOST_HOUSE;
-  }
-
-  private isWallPosition(x: number, y: number): boolean {
-    return this.isWall(x, y);
-  }
-
-  private isSpecialTilePosition(x: number, y: number): boolean {
-    return [
-      TileType.TRAP,
-      TileType.TELEPORT,
-      TileType.GHOST_HOUSE
-    ].includes(this.tileMap[y]?.[x]);
+    this.levelManager.createPellets(this.pellets, this.powerPellets);
   }
 
   private setupSystems() {
     this.inputSystem = new InputSystem(this);
     this.collisionSystem = new CollisionSystem(this);
     this.aiSystem = new AISystem(this);
-
-    // Add overlap checks for special tiles
-    this.physics.add.overlap(this.player, this.trapTiles, (player, trap) => {
-      (trap as TrapTile).activate(player as Phaser.Physics.Arcade.Sprite);
-    });
-
-    // Teleport tile collision removed (teleports disabled)
-    // this.physics.add.overlap(this.player, this.teleportTiles, (player, teleport) => {
-    //   (teleport as TeleportTile).teleport(player as Phaser.Physics.Arcade.Sprite);
-    // });
+    if (this.player && this.trapTiles) {
+      this.physics.add.overlap(this.player, this.trapTiles, (player, trap) => {
+        (trap as TrapTile).activate(player as Phaser.Physics.Arcade.Sprite);
+      });
+    }
   }
 
   private setupEvents() {
+    this.events.on('cherry-collected', (poisoned: boolean) => {
+      this.score += poisoned ? 0 : GAME.CHERRY_POINTS;
+      if (!poisoned) this.events.emit('score-changed', this.score);
+      else {
+        this.controlsInverted = true;
+        this.controlsInversionTargetScore = this.score + 200;
+        if (this.player && this.player.active) this.player.setData('controlsInverted', true);
+        this.events.emit('controls-inverted-started', this.controlsInversionTargetScore);
+      }
+      this.soundManager.playPellet();
+      this.respawnCherry();
+    });
+
     this.events.on('pellet-collected', (pellet: Pellet) => {
       this.score += pellet.isPowerPellet ? 50 : 10;
       this.events.emit('score-changed', this.score);
       this.soundManager.playPellet();
-
-      if (pellet.isPowerPellet) {
-        this.activatePowerMode();
-        this.soundManager.playPowerUp();
-      }
-
-      if (this.pellets.countActive() === 0 && this.powerPellets.countActive() === 0) {
-        this.events.emit('level-complete');
-      }
+      if (pellet.isPowerPellet) this.activatePowerMode();
+      if (this.pellets.countActive() === 0 && this.powerPellets.countActive() === 0) this.events.emit('level-complete');
     });
 
-    this.events.on('ghost-captured', (_ghost: Enemy) => {
+    this.events.on('ghost-captured', () => {
       this.score += 200;
       this.events.emit('score-changed', this.score);
       this.soundManager.playGhostDeath();
@@ -418,117 +210,174 @@ export default class GameScene extends Phaser.Scene {
       this.lives--;
       this.events.emit('lives-changed', this.lives);
       this.soundManager.playPlayerDeath();
+      if (this.lives <= 0) this.gameOver();
+      else this.resetPositions();
+    });
 
-      if (this.lives <= 0) {
-        this.gameOver();
-      } else {
-        this.resetPositions();
+    this.events.on('score-changed', (newScore: number) => {
+      if (this.controlsInverted && this.controlsInversionTargetScore !== null && newScore >= this.controlsInversionTargetScore) {
+        this.controlsInverted = false;
+        this.controlsInversionTargetScore = null;
+        if (this.player && this.player.active) this.player.setData('controlsInverted', false);
+        this.events.emit('controls-inverted-ended', newScore);
+      }
+      if (newScore >= this.nextTrapRelocateScore) {
+        this.relocateTraps();
+        this.nextTrapRelocateScore += 300;
+      }
+    });
+  }
+
+  private relocateTraps(): void {
+    if (!this.trapTiles) return;
+    const prevCount = Math.max(1, this.trapTiles.getChildren().length || 3);
+    for (const t of this.trapTiles.getChildren()) {
+      const tr = t as any;
+      const tile = this.worldToTile(tr.x, tr.y);
+      if (this.tileMap[tile.y]) this.tileMap[tile.y][tile.x] = TileType.EMPTY;
+      tr.destroy();
+    }
+    this.trapTiles.clear(true, true);
+
+    const placed: { x: number; y: number }[] = [];
+    let attempts = 0;
+    while (placed.length < prevCount && attempts < 600) {
+      attempts++;
+      const tx = Phaser.Math.Between(2, GRID.COLUMNS - 3);
+      const ty = Phaser.Math.Between(2, GRID.ROWS - 3);
+      if (this.tileMap[ty][tx] !== TileType.EMPTY) continue;
+      if (Math.abs(tx - this.ghostHousePosition.x) <= 3 && Math.abs(ty - this.ghostHousePosition.y) <= 3) continue;
+      if (!PathFinder.isSafeTile(this.tileMap, tx, ty)) continue;
+      this.tileMap[ty][tx] = TileType.TRAP;
+      placed.push({ x: tx, y: ty });
+    }
+    for (const p of placed) {
+      const wp = this.tileToWorld(p.x, p.y);
+      this.trapTiles.add(new TrapTile(this, wp.x, wp.y, this.fxManager));
+    }
+  }
+
+  private teleportGhostNearPlayer(ghost: Enemy): void {
+    const now = this.time.now;
+    if (now < (this.ghostTeleportCooldowns.get(ghost.id) || 0)) return;
+    if (ghost.stateData.state === GhostState.EATEN || ghost.stateData.state === GhostState.FRIGHTENED) return;
+    const playerTile = this.getPlayerTile();
+    const teleportPos = PathFinder.findTeleportPosition(this.tileMap, playerTile.x, playerTile.y, 3, 6);
+    if (teleportPos) {
+      const wPos = this.tileToWorld(teleportPos.x, teleportPos.y);
+      ghost.setPosition(wPos.x, wPos.y);
+      this.fxManager.spawnTeleportParticles(ghost.x, ghost.y);
+      this.ghostTeleportCooldowns.set(ghost.id, now + GAME.GHOST_TELEPORT_COOLDOWN);
+    }
+  }
+
+  private spawnCherries(): void {
+    this.cherries = this.add.group();
+    const poisonedIndex = Phaser.Math.Between(0, 2);
+    for (let i = 0; i < 3; i++) {
+        let attempts = 0;
+        while (attempts < 100) {
+            attempts++;
+            const tx = Phaser.Math.Between(2, GRID.COLUMNS - 3);
+            const ty = Phaser.Math.Between(2, GRID.ROWS - 3);
+            if (this.tileMap[ty][tx] === TileType.EMPTY) {
+                const pos = this.tileToWorld(tx, ty);
+                this.cherries.add(new Cherry(this, pos.x, pos.y, i === poisonedIndex, this.fxManager));
+                break;
+            }
+        }
+    }
+  }
+
+  private respawnCherry(): void {
+    this.time.delayedCall(8000, () => {
+      if (this.isGameOver) return;
+      let attempts = 0;
+      while (attempts < 100) {
+        attempts++;
+        const tx = Phaser.Math.Between(2, GRID.COLUMNS - 3);
+        const ty = Phaser.Math.Between(2, GRID.ROWS - 3);
+        if (this.tileMap[ty][tx] === TileType.EMPTY) {
+          const pos = this.tileToWorld(tx, ty);
+          this.cherries.add(new Cherry(this, pos.x, pos.y, Math.random() < 0.3, this.fxManager));
+          break;
+        }
       }
     });
   }
 
   private activatePowerMode() {
     this.player.activatePowerMode();
-
-    this.ghosts.getChildren().forEach((ghost) => {
-      const g = ghost as Enemy;
-      this.aiSystem.setState(g, GhostState.FRIGHTENED, GAME.POWER_MODE_DURATION);
-    });
+    this.ghostManager.activatePowerMode();
   }
 
   private resetPositions() {
-    this.player.setPosition(
-      GRID.TILE_SIZE * (Math.floor(GRID.COLUMNS / 2) + 0.5),
-      GRID.TILE_SIZE * (Math.floor(GRID.ROWS / 2) + 2.5)
-    );
+    const pos = this.tileToWorld(Math.floor(GRID.COLUMNS / 2), GRID.ROWS - 4);
+    this.player.setPosition(pos.x, pos.y);
+    this.player.setData('caught', false);
+    this.player.setData('trapEffect', false);
+    this.player.clearTint();
+    this.player.alpha = 1;
+    const houseX = this.ghostHousePosition.x;
+    const houseY = this.ghostHousePosition.y;
+    const spawnTiles = [{ x: houseX - 1, y: houseY }, { x: houseX + 1, y: houseY }, { x: houseX, y: houseY - 1 }, { x: houseX, y: houseY + 1 }];
     this.ghosts.getChildren().forEach((ghost, i) => {
       const g = ghost as Enemy;
-      // Use the same corner positions as in setupGhosts
-      const positions = [
-        { x: 1.5, y: 1.5 },   // Top-left corner
-        { x: GRID.COLUMNS - 1.5, y: 1.5 },  // Top-right corner
-        { x: 1.5, y: GRID.ROWS - 1.5 },  // Bottom-left corner
-        { x: GRID.COLUMNS - 1.5, y: GRID.ROWS - 1.5 }  // Bottom-right corner
-      ];
-      g.setPosition(
-        positions[i].x * GRID.TILE_SIZE,
-        positions[i].y * GRID.TILE_SIZE
-      );
+      const wp = this.tileToWorld(spawnTiles[i].x, spawnTiles[i].y);
+      g.setPosition(wp.x, wp.y);
       g.respawn();
-
-      // Restore movement toward center
-      const centerX = GRID.WIDTH / 2;
-      const centerY = GRID.HEIGHT / 2;
-      const dx = centerX - (positions[i].x * GRID.TILE_SIZE);
-      const dy = centerY - (positions[i].y * GRID.TILE_SIZE);
-      const angle = Math.atan2(dy, dx);
-
-      g.setVelocity(
-        Math.cos(angle) * GAME.GHOST_SPEED,
-        Math.sin(angle) * GAME.GHOST_SPEED
-      );
-      g.direction.set(Math.sign(Math.cos(angle)), Math.sign(Math.sin(angle)));
-      g.stateData = { state: GhostState.CHASE, duration: 20000 };
+      g.setVelocity(0, 0);
+      this.time.delayedCall(1000 + i * 500, () => { if (g.active) g.stateData = { state: GhostState.CHASE, duration: 20000 }; });
     });
   }
 
   private gameOver() {
-    console.log('Game Over triggered');
     this.isGameOver = true;
-    // this.scene.pause(); // Do not pause, just rely on isGameOver guard
-    this.scene.launch('UIScene', {
-      score: this.score,
-      isGameOver: true
-    });
-
-    // Backup restart listener in GameScene
-    this.input.keyboard?.once('keydown-SPACE', () => {
-      if (this.isGameOver) {
-        this.scene.stop('UIScene');
-        this.scene.restart(); // Restart directly
-      }
-    });
+    this.scene.launch('UIScene', { score: this.score, isGameOver: true });
+    this.input.keyboard?.once('keydown-SPACE', () => { if (this.isGameOver) { this.scene.stop('UIScene'); this.scene.restart(); } });
   }
 
-  update(_time: number, _delta: number) {
+  private getPlayerTile(): { x: number; y: number } {
+    return this.worldToTile(this.player.x, this.player.y);
+  }
+
+  update() {
     if (this.isGameOver) return;
-
-    this.inputSystem.update();
-    this.player.update(this.inputSystem.cursors);
-
-    // Update player tracking
-    this.playerPosition.set(this.player.x, this.player.y);
-    const playerBody = this.player.body as Phaser.Physics.Arcade.Body;
-    if (playerBody.velocity.length() > 0) {
-      this.playerDirection.set(
-        playerBody.velocity.x,
-        playerBody.velocity.y
-      ).normalize();
+    if (this.inputSystem && this.player) {
+      this.inputSystem.update();
+      this.player.update(this.inputSystem.cursors);
+      this.playerPosition.set(this.player.x, this.player.y);
+      const playerBody = this.player.body as Phaser.Physics.Arcade.Body;
+      if (playerBody.velocity.length() > 0) this.playerDirection.set(playerBody.velocity.x, playerBody.velocity.y).normalize();
     }
+    if (this.aiSystem && this.ghosts) this.aiSystem.update(this.ghosts.getChildren() as Enemy[]);
+    if (this.ghosts) this.ghosts.getChildren().forEach(g => (g as Enemy).update());
+    if (this.collisionSystem) this.collisionSystem.update();
+    if (this.cherries) this.cherries.getChildren().forEach(c => (c as any).updateVisuals());
+    if (this.pellets && this.player) this.pellets.getChildren().forEach(p => { if ((p as any).active && (p as any).isMoving) (p as any).updateMove(this.player.x, this.player.y); });
+    
+    if (this.mazeEventManager) this.mazeEventManager.update();
+    if (this.ghostManager) this.ghostManager.updateInternal();
 
-    this.aiSystem.update(this.ghosts.getChildren() as Enemy[]);
-
-    // Update each ghost
-    this.ghosts.getChildren().forEach((ghost) => {
-      const g = ghost as Enemy;
-      g.update();
-    });
-
-    this.collisionSystem.update();
-
-    // Check collisions with dynamic walls
-    this.physics.collide(this.player, this.dynamicWalls);
-    this.physics.collide(this.ghosts, this.dynamicWalls);
-
-    // Physics is handled automatically by Phaser - manual step was causing ghosts to not move!
-    // this.physics.world.step(delta / 1000);
+    const now = this.time.now;
+    if (now - this.lastGhostTeleport > this.ghostTeleportInterval) {
+      const alive = this.ghosts.getChildren().filter(g => (g as Enemy).active && (g as Enemy).stateData.state !== GhostState.EATEN && (g as Enemy).stateData.state !== GhostState.FRIGHTENED) as Enemy[];
+      if (alive.length > 0) {
+        this.teleportGhostNearPlayer(Phaser.Utils.Array.GetRandom(alive) as Enemy);
+        this.lastGhostTeleport = now;
+        this.ghostTeleportInterval = Phaser.Math.Between(GAME.GHOST_TELEPORT_INTERVAL_MIN, GAME.GHOST_TELEPORT_INTERVAL_MAX);
+      }
+    }
   }
 
   getGhostPosition(type: string): Phaser.Math.Vector2 {
-    const ghost = this.ghosts.getChildren().find(g =>
-      (g as Enemy).ghostType === type
-    ) as Enemy;
-
+    const ghost = this.ghosts.getChildren().find(g => (g as Enemy).ghostType === type) as Enemy;
     return ghost ? new Phaser.Math.Vector2(ghost.x, ghost.y) : new Phaser.Math.Vector2();
+  }
+
+  isWall(x: number, y: number): boolean { return this.tileMap[y]?.[x] === TileType.WALL; }
+
+  isValidTile(x: number, y: number): boolean {
+    return x >= 0 && x < GRID.COLUMNS && y >= 0 && y < GRID.ROWS && !this.isWall(x, y) && this.tileMap[y][x] !== TileType.GHOST_HOUSE;
   }
 }
