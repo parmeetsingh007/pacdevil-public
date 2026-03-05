@@ -12,7 +12,7 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     assetsDir: 'assets',
-    sourcemap: true,
+    sourcemap: false, // Disabled to prevent source map errors in devtools
     minify: 'esbuild',
     rollupOptions: {
       input: {

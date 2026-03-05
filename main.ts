@@ -6,8 +6,8 @@ import UIScene from './scenes/UIScene';
 
 const config: Phaser.Types.Core.GameConfig = {
   type: Phaser.AUTO,
-  width: 800,
-  height: 600,
+  width: 456,  // 19 columns * 24px
+  height: 504, // 21 rows * 24px
   parent: 'game-container',
   backgroundColor: '#0a0a15',
   scene: [BootScene, MenuScene, GameScene, UIScene],
@@ -19,7 +19,7 @@ const config: Phaser.Types.Core.GameConfig = {
     }
   },
   scale: {
-    mode: Phaser.Scale.FIT,
+    mode: Phaser.Scale.NONE, // No auto-scaling, fixed size
     autoCenter: Phaser.Scale.CENTER_BOTH
   },
   render: {
