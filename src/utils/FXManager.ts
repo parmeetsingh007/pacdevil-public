@@ -1,6 +1,5 @@
 import Phaser from 'phaser';
 import { COLORS } from './Constants';
-
 export class FXManager {
   constructor(private scene: Phaser.Scene) { }
 
@@ -101,6 +100,36 @@ export class FXManager {
       duration: 300,
       onComplete: () => zap.destroy()
     });
+  }
+
+  spawnCherryParticles(x: number, y: number, poisoned: boolean) {
+    const tint = poisoned ? [COLORS.POISONED_CHERRY_COLOR, 0xffffff] : [COLORS.CHERRY_COLOR, 0xffaaaa];
+    const particles = this.scene.add.particles(x, y, 'particle', {
+      speed: { min: 60, max: 160 },
+      scale: { start: 0.8, end: 0 },
+      alpha: { start: 1, end: 0 },
+      tint: tint,
+      lifespan: 700,
+      quantity: 14,
+      blendMode: 'ADD'
+    });
+    particles.explode(14);
+    this.scene.time.delayedCall(1200, () => particles.destroy());
+
+    if (poisoned) {
+      // Extra green cloud for poison warning
+      const cloud = this.scene.add.particles(x, y, 'particle', {
+        speed: { min: 20, max: 60 },
+        scale: { start: 1, end: 0 },
+        alpha: { start: 0.7, end: 0 },
+        tint: [0x44ff66],
+        lifespan: 1200,
+        quantity: 8,
+        blendMode: 'ADD'
+      });
+      cloud.explode(8);
+      this.scene.time.delayedCall(1500, () => cloud.destroy());
+    }
   }
 
   spawnTeleportParticles(x: number, y: number) {

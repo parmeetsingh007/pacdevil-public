@@ -9,6 +9,7 @@ export class AssetGenerator {
         this.createPlayerTexture();
         this.createGhostTextures();
         this.createPelletTexture();
+        this.createTrapTileTexture();
         this.createParticleTexture();
     }
 
@@ -70,6 +71,22 @@ export class AssetGenerator {
         graphics.fillRect(size - 2, size - 2, 4, 4);
 
         graphics.generateTexture('pellet', size * 2, size * 2);
+        graphics.destroy();
+    }
+
+    private createTrapTileTexture() {
+        const graphics = this.scene.make.graphics({ x: 0, y: 0 });
+        const size = GRID.TILE_SIZE;
+
+        // Trap tile - simple opaque red circle for clarity
+        graphics.fillStyle(COLORS.TRAP_COLOR, 1);
+        graphics.fillCircle(size / 2, size / 2, size / 2 - 2);
+
+        // Subtle darker rim
+        graphics.lineStyle(2, 0x990000, 1);
+        graphics.strokeCircle(size / 2, size / 2, size / 2 - 3);
+
+        graphics.generateTexture('trap-tile', size, size);
         graphics.destroy();
     }
 
