@@ -67,7 +67,10 @@ export default class AISystem {
 
         // Filter valid ones
         const validDirs = possibleDirs.filter(dir =>
-          this.gameScene.isValidTile(currentTileX + dir.x, currentTileY + dir.y)
+          ghost.isPhasing
+            ? (currentTileX + dir.x >= 0 && currentTileX + dir.x < this.gameScene.tileColumns &&
+               currentTileY + dir.y >= 0 && currentTileY + dir.y < this.gameScene.tileRows)
+            : this.gameScene.isValidTile(currentTileX + dir.x, currentTileY + dir.y)
         );
 
         if (validDirs.length > 0) {
@@ -94,6 +97,11 @@ export default class AISystem {
       new Phaser.Math.Vector2(1, 0)   // Right
     ];
 
+    // Phasing ghosts can enter any tile (only respect world bounds)
+    const tileCheck = (tx: number, ty: number) => ghost.isPhasing
+      ? (tx >= 0 && tx < this.gameScene.tileColumns && ty >= 0 && ty < this.gameScene.tileRows)
+      : this.gameScene.isValidTile(tx, ty);
+
     // Filter out walls and reversing (unless only option or frightened)
     const validDirs = possibleDirs.filter(dir => {
       // Don't go back unless stuck
@@ -101,20 +109,16 @@ export default class AISystem {
         dir.x === -ghost.direction.x &&
         dir.y === -ghost.direction.y &&
         ghost.stateData.state !== GhostState.FRIGHTENED) {
-        // Allow reversing only if it's the only valid move (dead end)
-        // But for now, let's filter it out and handle dead ends by empty list
-        // Actually, Dead End logic: in Pacman dead ends only happen in ghost house or special maps
-        // We should allow reversing if it's the ONLY valid move.
         return false;
       }
 
-      return this.gameScene.isValidTile(tileX + dir.x, tileY + dir.y);
+      return tileCheck(tileX + dir.x, tileY + dir.y);
     });
 
     // If we filtered all out (e.g. dead end), allow reversing
     if (validDirs.length === 0) {
       const reverseDir = possibleDirs.filter(dir =>
-        this.gameScene.isValidTile(tileX + dir.x, tileY + dir.y)
+        tileCheck(tileX + dir.x, tileY + dir.y)
       );
       validDirs.push(...reverseDir);
     }
@@ -152,8 +156,16 @@ export default class AISystem {
       ghost.setDirection(bestDir);
 
       let speed = GAME.GHOST_SPEED;
-      if (ghost.stateData.state === GhostState.FRIGHTENED) speed = GAME.FRIGHTENED_SPEED;
-      if (ghost.stateData.state === GhostState.EATEN) speed = GAME.GHOST_SPEED * 2;
+      if (ghost.stateData.state === GhostState.FRIGHTENED) {
+        speed = GAME.FRIGHTENED_SPEED;
+      } else if (ghost.stateData.state === GhostState.EATEN) {
+        speed = GAME.GHOST_SPEED * 2;
+      }
+
+      // Phasing gives a speed boost only when the ghost is in a normal (CHASE/SCATTER) state.
+      if (ghost.isPhasing && ghost.stateData.state !== GhostState.FRIGHTENED && ghost.stateData.state !== GhostState.EATEN) {
+        speed = GAME.GHOST_SPEED * 1.4; // faster while wall-phasing
+      }
 
       ghost.setVelocity(bestDir.x * speed, bestDir.y * speed);
     } else {
@@ -202,20 +214,22 @@ export default class AISystem {
   }
 
   private getScatterTarget(ghost: Enemy): Phaser.Math.Vector2 {
+    const mx = this.gameScene.mazeX;
+    const my = this.gameScene.mazeY;
     const corners: Record<GhostType, Phaser.Math.Vector2> = {
-      blinky: new Phaser.Math.Vector2(GRID.WIDTH, 0),
-      pinky: new Phaser.Math.Vector2(0, 0),
-      inky: new Phaser.Math.Vector2(GRID.WIDTH, GRID.HEIGHT),
-      clyde: new Phaser.Math.Vector2(0, GRID.HEIGHT)
+      blinky: new Phaser.Math.Vector2(mx + GRID.WIDTH, my),
+      pinky:  new Phaser.Math.Vector2(mx, my),
+      inky:   new Phaser.Math.Vector2(mx + GRID.WIDTH, my + GRID.HEIGHT),
+      clyde:  new Phaser.Math.Vector2(mx, my + GRID.HEIGHT)
     };
     return corners[ghost.ghostType as GhostType];
   }
 
   private getEatenTarget(ghost: Enemy): Phaser.Math.Vector2 {
-    const houseCenter = new Phaser.Math.Vector2(
-      GRID.WIDTH / 2,
-      GRID.HEIGHT / 2 + 2 * GRID.TILE_SIZE
-    );
+    // Use the actual ghost house position from the game scene, offsetted correctly
+    const house = this.gameScene.ghostHousePosition ?? { x: Math.floor(GRID.COLUMNS / 2), y: Math.floor(GRID.ROWS / 2) };
+    const houseWorld = this.gameScene.tileToWorld(house.x, house.y);
+    const houseCenter = new Phaser.Math.Vector2(houseWorld.x, houseWorld.y);
 
     // Check if reached house
     if (Phaser.Math.Distance.Between(ghost.x, ghost.y, houseCenter.x, houseCenter.y) < 10) {
@@ -229,6 +243,12 @@ export default class AISystem {
   setState(ghost: Enemy, newState: GhostState, duration?: number) {
     if (this.stateTimers.has(ghost.id)) {
       this.stateTimers.get(ghost.id)?.remove();
+    }
+
+    // Resilient ghosts ignore the frightened state and stay in CHASE
+    if (newState === GhostState.FRIGHTENED && ghost.isResilient) {
+      ghost.stateData = { state: GhostState.CHASE, duration: duration || 0 };
+      return;
     }
 
     ghost.stateData = {
