@@ -14,6 +14,9 @@ declare module 'phaser' {
         getGhostPosition?(type: string): Phaser.Math.Vector2;
         isWall?(x: number, y: number): boolean;
         isValidTile?(x: number, y: number): boolean;
+        isGhostWalkable?(x: number, y: number): boolean;
+        isInsideGhostHouse?(x: number, y: number): boolean;
+        getGhostTeleportCooldownRemaining?(ghostId: number): number;
     }
 }
 

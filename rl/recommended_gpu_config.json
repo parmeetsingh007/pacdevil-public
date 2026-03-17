@@ -1,0 +1,55 @@
+{
+  "env": {
+    "grid_size": 21,
+    "max_steps": 300,
+    "num_ghosts": 4,
+    "prediction_horizon": 3,
+    "num_actions_per_ghost": 5,
+    "observation_channels": 9,
+    "trap_freeze_duration": 3
+  },
+  "network": {
+    "conv_channels": [32, 64],
+    "num_residual_blocks": 4,
+    "residual_channels": 64,
+    "final_conv_channels": 128,
+    "adaptive_pool_size": 4,
+    "shared_hidden_dim": 512,
+    "shared_output_dim": 256,
+    "head_hidden_dim": 128,
+    "use_batch_norm": true,
+    "use_attention": true,
+    "dropout_conv": 0.1,
+    "dropout_fc": 0.1
+  },
+  "ppo": {
+    "learning_rate": 0.0003,
+    "gamma": 0.99,
+    "gae_lambda": 0.95,
+    "clip_epsilon": 0.2,
+    "value_loss_coef": 0.5,
+    "entropy_coef": 0.01,
+    "max_grad_norm": 0.5,
+    "ppo_epochs": 10,
+    "batch_size": 1024,
+    "value_clip": 0.2,
+    "target_kl": 0.02,
+    "weight_decay": 0.0001,
+    "lr_scheduler_T0": 100,
+    "lr_scheduler_T_mult": 2,
+    "lr_min": 0.000001
+  },
+  "training": {
+    "num_updates": 800,
+    "rollout_steps": 512,
+    "num_envs": 8,
+    "save_interval": 50,
+    "plot_interval": 100,
+    "render_interval": 50,
+    "eval_episodes": 50,
+    "eval_render_episodes": 5,
+    "model_dir": "trained_models",
+    "log_dir": "training_logs",
+    "seed": 42
+  }
+}

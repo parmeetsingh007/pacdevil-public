@@ -6358,4 +6358,3 @@ return new `+this.key+`();
  * @copyright    2013-2025 Phaser Studio Inc.
  * @license      {@link https://opensource.org/licenses/MIT|MIT License}
  */p.exports={Format:t(27902),Pad:t(41836),RemoveAt:t(33628),Reverse:t(27671),UppercaseFirst:t(35355),UUID:t(45650)}}},yt={};function xt(p){var S=yt[p];if(S!==void 0)return S.exports;var t=yt[p]={exports:{}};return Tt[p](t,t.exports,xt),t.exports}xt.g=function(){if(typeof globalThis=="object")return globalThis;try{return this||new Function("return this")()}catch{if(typeof window=="object")return window}}();var Ct=xt(85454);return Ct})())})(St);var At=St.exports;const Rt=Pt(At);export{Rt as P};
-//# sourceMappingURL=phaser-0RJB29YE.js.map

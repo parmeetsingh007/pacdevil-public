@@ -13,6 +13,7 @@
     "clean": "rm -rf dist"
   },
   "dependencies": {
+    "onnxruntime-web": "^1.24.3",
     "phaser": "^3.87.0"
   },
   "devDependencies": {

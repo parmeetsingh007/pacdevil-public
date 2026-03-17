@@ -1,7 +1,8 @@
 import Phaser from 'phaser';
 import Enemy from '../entities/Enemy';
-import { GRID, GAME } from '../utils/Constants';
+import { GRID, GAME, TileType } from '../utils/Constants';
 import GameScene from '../scenes/GameScene';
+import { RLInferenceService } from './RLInferenceService';
 
 export enum GhostState {
   CHASE,
@@ -12,40 +13,240 @@ export enum GhostState {
 
 type GhostType = 'blinky' | 'pinky' | 'inky' | 'clyde';
 
+/** Direction vectors indexed to match the RL environment's DIRECTION_DELTAS. */
+const DIR_VECTORS = [
+  new Phaser.Math.Vector2(0, 0),   // 0: stay
+  new Phaser.Math.Vector2(0, -1),  // 1: up
+  new Phaser.Math.Vector2(0, 1),   // 2: down
+  new Phaser.Math.Vector2(-1, 0),  // 3: left
+  new Phaser.Math.Vector2(1, 0)    // 4: right
+];
+
 export default class AISystem {
   private stateTimers: Map<number, Phaser.Time.TimerEvent> = new Map();
   private gameScene: GameScene;
+  private rlService: RLInferenceService;
+  private visitedMap: number[][]; // (9th channel) - simple visited mask
+  private isRLReady = false;
+  private rlPending = false;
+  private rlDirections: Map<number, Phaser.Math.Vector2> = new Map();
+  private logCount = 0;
 
   constructor(private scene: Phaser.Scene) {
     this.gameScene = scene as GameScene;
+    this.rlService = new RLInferenceService();
+    this.visitedMap = Array(GRID.ROWS).fill(0).map(() => Array(GRID.COLUMNS).fill(0));
+
+    // Initialize RL once
+    this.rlService.init().then(() => {
+      this.isRLReady = true;
+      const spec = this.rlService.getModelSpec();
+      console.log(`AISystem: RL Agent ready (C=${spec.channels}, G=${spec.gridSize}, A=${spec.actionDim}).`);
+    }).catch(() => {
+      this.isRLReady = false;
+    });
+  }
+
+  /** Convert world coordinates to tile coordinates, accounting for maze offset. */
+  private worldToTile(wx: number, wy: number): { x: number; y: number } {
+    return this.gameScene.worldToTile(wx, wy);
+  }
+
+  /** Convert tile coordinates to world center, accounting for maze offset. */
+  private tileCenter(tx: number, ty: number): { x: number; y: number } {
+    return this.gameScene.tileToWorld(tx, ty);
+  }
+
+  /** Check if a ghost can walk on this tile (walls block, ghost-house tiles are OK). */
+  private isGhostWalkable(tx: number, ty: number, ghost: Enemy): boolean {
+    if (ghost.isPhasing) {
+      return tx >= 0 && tx < this.gameScene.tileColumns && ty >= 0 && ty < this.gameScene.tileRows;
+    }
+    return this.gameScene.isGhostWalkable(tx, ty);
   }
 
   update(ghosts: Enemy[]) {
+    // 1. Decay the visited map slightly (matches env visited *= 0.97)
+    for (let y = 0; y < GRID.ROWS; y++) {
+      for (let x = 0; x < GRID.COLUMNS; x++) {
+        this.visitedMap[y][x] *= 0.97;
+      }
+    }
+
+    // 2. Mark current ghost locations using correct tile coords
+    ghosts.forEach(ghost => {
+      const t = this.worldToTile(ghost.x, ghost.y);
+      if (t.y >= 0 && t.y < GRID.ROWS && t.x >= 0 && t.x < GRID.COLUMNS) {
+        this.visitedMap[t.y][t.x] = 1.0;
+      }
+    });
+
+    // 3. Fire one centralized RL inference call per frame
+    this.dispatchRLActions(ghosts);
+
+    // 4. Per-ghost behavior: tile-center decisions + stuck recovery
     ghosts.forEach(ghost => {
       this.updateGhostBehavior(ghost);
     });
   }
 
+  /** Centralized RL dispatch: call the model once and apply to the targeted ghost. */
+  private dispatchRLActions(_ghosts: Enemy[]) {
+    if (!this.isRLReady || this.rlPending) return;
+
+    // Deterministic ghost ordering matching training
+    const ghostOrder = ['blinky', 'pinky', 'inky', 'clyde'];
+    const allGhostsOrdered: Enemy[] = [];
+    for (const t of ghostOrder) {
+      const found = (this.gameScene.ghosts.getChildren() as Enemy[]).find(g => (g as Enemy).ghostType === t) as Enemy | undefined;
+      if (found) allGhostsOrdered.push(found);
+    }
+    if (allGhostsOrdered.length === 0) return;
+
+    // Skip RL if all ghosts are in special states
+    const anyChaseOrScatter = allGhostsOrdered.some(g =>
+      g.stateData.state === GhostState.CHASE || g.stateData.state === GhostState.SCATTER
+    );
+    if (!anyChaseOrScatter) return;
+
+    // Build observation
+    const pacmanPos = this.worldToTile(this.gameScene.player.x, this.gameScene.player.y);
+    const ghostPosList = allGhostsOrdered.map(g => this.worldToTile(g.x, g.y));
+    const ghostPhasingFlags = allGhostsOrdered.map(g => !!g.isPhasing);
+    const ghostTeleportCooldowns = allGhostsOrdered.map(g => this.gameScene.getGhostTeleportCooldownRemaining(g.id));
+
+    // Bug #2 fix: only mark actual WALL tiles, not ghost-house tiles
+    const wallsSet = new Set<string>();
+    if (this.gameScene.tileMap) {
+      for (let y = 0; y < GRID.ROWS; y++) {
+        for (let x = 0; x < GRID.COLUMNS; x++) {
+          if (this.gameScene.tileMap[y]?.[x] === TileType.WALL) {
+            wallsSet.add(`${x},${y}`);
+          }
+        }
+      }
+    }
+
+    const trapsSet = new Set<string>();
+    if (this.gameScene.trapTiles) {
+      this.gameScene.trapTiles.getChildren().forEach(t => {
+        const tp = this.worldToTile((t as any).x, (t as any).y);
+        trapsSet.add(`${tp.x},${tp.y}`);
+      });
+    }
+
+    const obs = this.rlService.buildObservation(
+      GRID.COLUMNS,
+      GRID.ROWS,
+      wallsSet,
+      pacmanPos,
+      trapsSet,
+      ghostPosList,
+      this.visitedMap,
+      ghostPhasingFlags,
+      ghostTeleportCooldowns,
+      GAME.GHOST_TELEPORT_COOLDOWN
+    );
+
+    this.rlPending = true;
+    this.rlService.getActionProbabilities(obs).then(probs => {
+      this.rlPending = false;
+      if (!probs || probs.length === 0) return;
+
+      const isActionValid = (combinedIdx: number): boolean => {
+        const targetGhostIdx = Math.floor(combinedIdx / 5);
+        const directionIdx = combinedIdx % 5;
+        const targetGhost = allGhostsOrdered[targetGhostIdx];
+        if (!targetGhost) return false;
+        if (targetGhost.stateData.state === GhostState.FRIGHTENED || targetGhost.stateData.state === GhostState.EATEN) return false;
+
+        const gTile = this.worldToTile(targetGhost.x, targetGhost.y);
+        if (this.gameScene.isInsideGhostHouse(gTile.x, gTile.y)) return false;
+        if (directionIdx <= 0) return false;
+
+        const chosenDir = DIR_VECTORS[directionIdx];
+        const tx = gTile.x + chosenDir.x;
+        const ty = gTile.y + chosenDir.y;
+        return this.isGhostWalkable(tx, ty, targetGhost);
+      };
+
+      const ranked = Array.from(probs)
+        .map((p, i) => ({ i, p }))
+        .sort((a, b) => b.p - a.p);
+
+      const selected = ranked.find(x => isActionValid(x.i));
+      if (!selected) return;
+
+      const combinedIdx = selected.i;
+      const targetGhostIdx = Math.floor(combinedIdx / 5);
+      const directionIdx = combinedIdx % 5;
+      const targetGhost = allGhostsOrdered[targetGhostIdx];
+      if (!targetGhost) return;
+
+      const gTile = this.worldToTile(targetGhost.x, targetGhost.y);
+      const chosenDir = DIR_VECTORS[directionIdx];
+      const tx = gTile.x + chosenDir.x;
+      const ty = gTile.y + chosenDir.y;
+
+      this.rlDirections.set(targetGhost.id, chosenDir.clone());
+
+      if (this.logCount < 200) {
+        const top = ranked.slice(0, 3).map(x => `${x.i}:${x.p.toFixed(3)}`).join(', ');
+        console.log(`RL Dispatch: selected=${combinedIdx} ghost=${targetGhostIdx}(${targetGhost.ghostType}) dir=${directionIdx} tile=(${gTile.x},${gTile.y})->(${tx},${ty}) top3=[${top}]`);
+        this.logCount++;
+      }
+    }).catch(() => {
+      this.rlPending = false;
+    });
+  }
+
   private updateGhostBehavior(ghost: Enemy) {
-    // Only make decisions when close to the center of a tile
-    const currentTileX = Math.floor(ghost.x / GRID.TILE_SIZE);
-    const currentTileY = Math.floor(ghost.y / GRID.TILE_SIZE);
+    const tile = this.worldToTile(ghost.x, ghost.y);
+    const center = this.tileCenter(tile.x, tile.y);
 
-    const centerX = (currentTileX * GRID.TILE_SIZE) + (GRID.TILE_SIZE / 2);
-    const centerY = (currentTileY * GRID.TILE_SIZE) + (GRID.TILE_SIZE / 2);
+    const dist = Phaser.Math.Distance.Between(ghost.x, ghost.y, center.x, center.y);
+    const isAtCenter = dist < 2;
 
-    const dist = Phaser.Math.Distance.Between(ghost.x, ghost.y, centerX, centerY);
-
-    // Check if we need to make a decision
-    const isAtCenter = dist < 4;
-
-    // Only make decisions at tile centers to avoid interfering with initial velocity
     if (isAtCenter) {
-      this.chooseDirection(ghost, currentTileX, currentTileY);
-      // Reset stuck counter when we successfully reach a decision point
+      // If the ghost is inside the ghost house, use a dedicated exit heuristic
+      if (this.gameScene.isInsideGhostHouse(tile.x, tile.y)) {
+        this.navigateOutOfHouse(ghost, tile.x, tile.y);
+        ghost.stuckFrames = 0;
+        return;
+      }
+
+      // Non-chase states continue to use local state-specific movement.
+      if (ghost.stateData.state === GhostState.FRIGHTENED || ghost.stateData.state === GhostState.EATEN) {
+        this.chooseDirection(ghost, tile.x, tile.y);
+        ghost.stuckFrames = 0;
+        return;
+      }
+
+      // CHASE/SCATTER: apply only RL command; no heuristic fallback policy.
+      const rlDir = this.rlDirections.get(ghost.id);
+      if (rlDir) {
+        const tx = tile.x + rlDir.x;
+        const ty = tile.y + rlDir.y;
+        if (this.isGhostWalkable(tx, ty, ghost)) {
+          ghost.setDirection(rlDir);
+          ghost.setVelocity(rlDir.x * GAME.GHOST_SPEED, rlDir.y * GAME.GHOST_SPEED);
+        } else {
+          ghost.setVelocity(0, 0);
+        }
+        this.rlDirections.delete(ghost.id);
+      } else {
+        // Keep moving in current valid direction; stop instead of heuristic rerouting.
+        const tx = tile.x + ghost.direction.x;
+        const ty = tile.y + ghost.direction.y;
+        if (this.isGhostWalkable(tx, ty, ghost)) {
+          ghost.setVelocity(ghost.direction.x * GAME.GHOST_SPEED, ghost.direction.y * GAME.GHOST_SPEED);
+        } else {
+          ghost.setVelocity(0, 0);
+        }
+      }
       ghost.stuckFrames = 0;
     } else {
-      // Stuck detection logic
+      // Stuck detection
       if (Math.abs(ghost.x - ghost.lastX) < 0.5 && Math.abs(ghost.y - ghost.lastY) < 0.5) {
         ghost.stuckFrames++;
       } else {
@@ -55,33 +256,54 @@ export default class AISystem {
       ghost.lastX = ghost.x;
       ghost.lastY = ghost.y;
 
-      // If stuck for ~1 second (60 frames), force a random direction
       if (ghost.stuckFrames > 60) {
-        // console.log(`Ghost ${ghost.id} is stuck! Forcing random direction.`);
-        const possibleDirs = [
-          new Phaser.Math.Vector2(0, -1),
-          new Phaser.Math.Vector2(0, 1),
-          new Phaser.Math.Vector2(-1, 0),
-          new Phaser.Math.Vector2(1, 0)
-        ];
-
-        // Filter valid ones
-        const validDirs = possibleDirs.filter(dir =>
-          ghost.isPhasing
-            ? (currentTileX + dir.x >= 0 && currentTileX + dir.x < this.gameScene.tileColumns &&
-               currentTileY + dir.y >= 0 && currentTileY + dir.y < this.gameScene.tileRows)
-            : this.gameScene.isValidTile(currentTileX + dir.x, currentTileY + dir.y)
-        );
-
-        if (validDirs.length > 0) {
-          const randomDir = Phaser.Utils.Array.GetRandom(validDirs);
-          ghost.setDirection(randomDir);
-          ghost.setVelocity(
-            randomDir.x * GAME.GHOST_SPEED,
-            randomDir.y * GAME.GHOST_SPEED
-          );
-        }
+        ghost.setVelocity(0, 0);
         ghost.stuckFrames = 0;
+      }
+    }
+  }
+
+  /** Navigate a ghost out of the ghost house toward the door (top, center). */
+  private navigateOutOfHouse(ghost: Enemy, tileX: number, tileY: number) {
+    const house = this.gameScene.ghostHousePosition;
+    // The door is at the top of the house: (house.x, house.y - doorOffset)
+    // In MazeGenerator, HOUSE_TOP = 2 and the door is at (HOUSE_DOOR_X, HOUSE_TOP)
+    // Ghost house center y ~ (HOUSE_TOP + HOUSE_BOT) / 2 = 5
+    // So the door is ~3 tiles above center.  Just move UP first, then toward door X.
+
+    let dir: Phaser.Math.Vector2;
+
+    // First priority: move toward the door's X column
+    if (tileX < house.x) {
+      dir = new Phaser.Math.Vector2(1, 0);
+    } else if (tileX > house.x) {
+      dir = new Phaser.Math.Vector2(-1, 0);
+    } else {
+      // Aligned with door X — move up toward the exit
+      dir = new Phaser.Math.Vector2(0, -1);
+    }
+
+    // Verify the direction is walkable
+    if (this.isGhostWalkable(tileX + dir.x, tileY + dir.y, ghost)) {
+      ghost.setDirection(dir);
+      ghost.setVelocity(dir.x * GAME.GHOST_SPEED, dir.y * GAME.GHOST_SPEED);
+      return;
+    }
+
+    // Fallback: just move up if possible
+    const upDir = new Phaser.Math.Vector2(0, -1);
+    if (this.isGhostWalkable(tileX, tileY - 1, ghost)) {
+      ghost.setDirection(upDir);
+      ghost.setVelocity(0, -GAME.GHOST_SPEED);
+      return;
+    }
+
+    // Last resort: any walkable direction
+    for (const d of [new Phaser.Math.Vector2(1, 0), new Phaser.Math.Vector2(-1, 0), new Phaser.Math.Vector2(0, 1)]) {
+      if (this.isGhostWalkable(tileX + d.x, tileY + d.y, ghost)) {
+        ghost.setDirection(d);
+        ghost.setVelocity(d.x * GAME.GHOST_SPEED, d.y * GAME.GHOST_SPEED);
+        return;
       }
     }
   }
@@ -89,7 +311,6 @@ export default class AISystem {
   private chooseDirection(ghost: Enemy, tileX: number, tileY: number) {
     let target = this.getTargetPosition(ghost);
 
-    // Get valid directions
     const possibleDirs = [
       new Phaser.Math.Vector2(0, -1), // Up
       new Phaser.Math.Vector2(0, 1),  // Down
@@ -97,21 +318,16 @@ export default class AISystem {
       new Phaser.Math.Vector2(1, 0)   // Right
     ];
 
-    // Phasing ghosts can enter any tile (only respect world bounds)
-    const tileCheck = (tx: number, ty: number) => ghost.isPhasing
-      ? (tx >= 0 && tx < this.gameScene.tileColumns && ty >= 0 && ty < this.gameScene.tileRows)
-      : this.gameScene.isValidTile(tx, ty);
+    const tileCheck = (tx: number, ty: number) => this.isGhostWalkable(tx, ty, ghost);
 
     // Filter out walls and reversing (unless only option or frightened)
     const validDirs = possibleDirs.filter(dir => {
-      // Don't go back unless stuck
       if (ghost.direction &&
         dir.x === -ghost.direction.x &&
         dir.y === -ghost.direction.y &&
         ghost.stateData.state !== GhostState.FRIGHTENED) {
         return false;
       }
-
       return tileCheck(tileX + dir.x, tileY + dir.y);
     });
 
@@ -126,24 +342,14 @@ export default class AISystem {
     let bestDir = new Phaser.Math.Vector2(0, 0);
 
     if (ghost.stateData.state === GhostState.FRIGHTENED) {
-      // Pick random valid direction
       if (validDirs.length > 0) {
         bestDir = Phaser.Utils.Array.GetRandom(validDirs);
       }
     } else {
-      // Pick direction that minimizes distance to target
       let minDst = Infinity;
-
       validDirs.forEach(dir => {
-        const nextTileX = tileX + dir.x;
-        const nextTileY = tileY + dir.y;
-
-        // Convert tile to world for distance check
-        const nextWorldX = nextTileX * GRID.TILE_SIZE + GRID.TILE_SIZE / 2;
-        const nextWorldY = nextTileY * GRID.TILE_SIZE + GRID.TILE_SIZE / 2;
-
-        const d = Phaser.Math.Distance.Between(nextWorldX, nextWorldY, target.x, target.y);
-
+        const nextCenter = this.tileCenter(tileX + dir.x, tileY + dir.y);
+        const d = Phaser.Math.Distance.Between(nextCenter.x, nextCenter.y, target.x, target.y);
         if (d < minDst) {
           minDst = d;
           bestDir = dir;
@@ -151,7 +357,6 @@ export default class AISystem {
       });
     }
 
-    // Apply movement
     if (bestDir.length() > 0) {
       ghost.setDirection(bestDir);
 
@@ -162,14 +367,12 @@ export default class AISystem {
         speed = GAME.GHOST_SPEED * 2;
       }
 
-      // Phasing gives a speed boost only when the ghost is in a normal (CHASE/SCATTER) state.
       if (ghost.isPhasing && ghost.stateData.state !== GhostState.FRIGHTENED && ghost.stateData.state !== GhostState.EATEN) {
-        speed = GAME.GHOST_SPEED * 1.4; // faster while wall-phasing
+        speed = GAME.GHOST_SPEED * 1.4;
       }
 
       ghost.setVelocity(bestDir.x * speed, bestDir.y * speed);
     } else {
-      // No valid direction found - keep current velocity instead of stopping
       console.warn(`Ghost at (${tileX},${tileY}) has no valid directions!`);
     }
   }

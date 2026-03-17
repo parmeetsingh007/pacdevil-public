@@ -341,6 +341,11 @@ export default class GameScene extends Phaser.Scene {
     return this.worldToTile(this.player.x, this.player.y);
   }
 
+  public getGhostTeleportCooldownRemaining(ghostId: number): number {
+    const expiresAt = this.ghostTeleportCooldowns.get(ghostId) || 0;
+    return Math.max(0, expiresAt - this.time.now);
+  }
+
   update() {
     if (this.isGameOver) return;
     if (this.inputSystem && this.player) {
@@ -379,5 +384,17 @@ export default class GameScene extends Phaser.Scene {
 
   isValidTile(x: number, y: number): boolean {
     return x >= 0 && x < GRID.COLUMNS && y >= 0 && y < GRID.ROWS && !this.isWall(x, y) && this.tileMap[y][x] !== TileType.GHOST_HOUSE;
+  }
+
+  /** Like isValidTile but allows ghost-house interior tiles so ghosts can exit. */
+  isGhostWalkable(x: number, y: number): boolean {
+    if (x < 0 || x >= GRID.COLUMNS || y < 0 || y >= GRID.ROWS) return false;
+    const tile = this.tileMap[y]?.[x];
+    return tile !== undefined && tile !== TileType.WALL;
+  }
+
+  /** Returns true when the tile at (x,y) is inside the ghost house region. */
+  isInsideGhostHouse(x: number, y: number): boolean {
+    return this.tileMap[y]?.[x] === TileType.GHOST_HOUSE;
   }
 }
