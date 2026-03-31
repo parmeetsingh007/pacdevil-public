@@ -3,7 +3,7 @@ node_modules/
 .venv/
 __pycache__/
 *.pyc
-
+node_modules/vite/bin/vite.js
 # Build output
 dist/
 *.tsbuildinfo
